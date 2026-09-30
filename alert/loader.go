@@ -76,6 +76,9 @@ func NewSupabaseRuleLoader(cfg config.Config, logger *zap.Logger) (*SupabaseRule
 	}, nil
 }
 
+// WatchChanges reloads all rules whenever anything that affects the active
+// rule set changes. All three tables must be in the supabase_realtime
+// publication or their events never arrive.
 func (s *SupabaseRuleLoader) WatchChanges(ctx context.Context, onUpdate func([]AlertRule)) error {
 	reload := func(source string) {
 		s.cache.Del("all_rules")
@@ -87,30 +90,31 @@ func (s *SupabaseRuleLoader) WatchChanges(ctx context.Context, onUpdate func([]A
 		onUpdate(updatedRules)
 	}
 
-	// Watch alert_rules — rule created/updated/deleted
-	err := s.realtime.ListenToPostgresChanges(realtime.PostgresChangesOptions{
-		Schema: s.schema,
-		Table:  "alert_rules",
-		Filter: "",
-	}, func(payload map[string]any) {
-		s.logger.Info("alert_rules changed — reloading rules")
-		reload("alert_rules")
-	})
-	if err != nil {
-		return fmt.Errorf("failed to watch alert_rules: %w", err)
+	watched := []struct {
+		table  string
+		reason string
+	}{
+		{"alert_rules", "rule created/updated/deleted"},
+		{"model_group", "group enabled toggle / group deleted"},
+		{"model_group_rules", "rule added to / removed from a group"},
 	}
 
-	// Watch model_group — enabled toggle fires here
-	err = s.realtime.ListenToPostgresChanges(realtime.PostgresChangesOptions{
-		Schema: s.schema,
-		Table:  "model_group",
-		Filter: "",
-	}, func(payload map[string]any) {
-		s.logger.Info("model_group changed — reloading rules")
-		reload("model_group")
-	})
-	if err != nil {
-		return fmt.Errorf("failed to watch model_group: %w", err)
+	for _, w := range watched {
+		table, reason := w.table, w.reason
+		err := s.realtime.ListenToPostgresChanges(realtime.PostgresChangesOptions{
+			Schema: s.schema,
+			Table:  table,
+			Filter: "",
+		}, func(payload map[string]any) {
+			s.logger.Info("Rules source changed — reloading",
+				zap.String("table", table),
+				zap.String("reason", reason),
+			)
+			reload(table)
+		})
+		if err != nil {
+			return fmt.Errorf("failed to watch %s: %w", table, err)
+		}
 	}
 
 	go func() {

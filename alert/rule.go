@@ -19,24 +19,30 @@ const (
 )
 
 type AlertRule struct {
-	ID             string            `json:"id"`
-	TenantID       string            `json:"tenant_id"` // filters messages to correct tenant
-	DeviceID       string            `json:"device_id"` // UUID — matches MQTT payload device_id
-	Topics         []string          `json:"topics"`
-	Table          string            `json:"table"`
-	Field          string            `json:"field"`
-	Device         string            `json:"device"` // label/name (was Machine)
-	Category       string            `json:"category"`
-	Conditions     []AlertCondition  `json:"conditions"`
+	ID         string           `json:"id"`
+	TenantID   string           `json:"tenant_id"` // filters messages to correct tenant
+	DeviceID   string           `json:"device_id"` // UUID — matches MQTT payload device_id
+	Topics     []string         `json:"topics"`
+	Table      string           `json:"table"`
+	Field      string           `json:"field"`
+	Device     string           `json:"device"` // device label/name shown in alerts
+	Category   string           `json:"category"`
+	Conditions []AlertCondition `json:"conditions"`
+
+	// Kept for compatibility — cooldown is handled by RuleManager only.
 	LastAlertTime  map[int]time.Time `json:"-"`
 	CooldownPeriod time.Duration     `json:"-"`
 	mu             sync.Mutex        `json:"-"`
 	logger         *zap.Logger
+
+	// fields = every payload field this rule's expressions read (lowercase).
+	// nil → unknown, rule is evaluated on every message for its device.
+	fields map[string]struct{}
 }
 
 type AlertCondition struct {
 	ID              int             `json:"id"`
-	Device          string          `json:"device"`
+	Device          string          `json:"device"` // legacy: uppercase field name
 	FieldName       string          `json:"fieldName"`
 	Operator        string          `json:"operator"`
 	Threshold       json.RawMessage `json:"threshold"` // string or number in DB
@@ -51,17 +57,14 @@ func (c *AlertCondition) ThresholdFloat() float64 {
 	if len(c.Threshold) == 0 {
 		return 0
 	}
-	// Try number first
 	var f float64
 	if err := json.Unmarshal(c.Threshold, &f); err == nil {
 		return f
 	}
-	// Try quoted string
 	var s string
 	if err := json.Unmarshal(c.Threshold, &s); err == nil {
-		var f2 float64
-		if _, err := fmt.Sscanf(s, "%f", &f2); err == nil {
-			return f2
+		if v, ok := parseLiteral(s); ok {
+			return v
 		}
 	}
 	return 0
@@ -90,11 +93,57 @@ func NewAlertRule(id, tenantID, deviceID string, topics []string, table, field, 
 		LastAlertTime:  make(map[int]time.Time),
 		CooldownPeriod: 30 * time.Second,
 		logger:         logger,
+		fields:         collectFields(conditions),
 	}
 }
 
+// Touches reports whether data contains at least one field this rule reads.
+// Used to skip evaluation on messages that carry none of the rule's fields
+// (heartbeats, other categories), so a rule only re-evaluates when its own
+// data changes.
+func (r *AlertRule) Touches(data map[string]float64) bool {
+	if r.fields == nil {
+		return true
+	}
+	for f := range r.fields {
+		if _, ok := data[f]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// collectFields extracts field names from every condition expression,
+// e.g. "aqi_usepa > 120 AND pm25 > pm10" → {aqi_usepa, pm25, pm10}.
+// Returns nil when nothing could be parsed.
+func collectFields(conditions []AlertCondition) map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, c := range conditions {
+		if c.FieldName != "" {
+			out[strings.ToLower(c.FieldName)] = struct{}{}
+		}
+		for _, andPart := range splitOn(c.Operator, "AND") {
+			for _, single := range splitOn(andPart, "OR") {
+				parts := strings.Fields(strings.TrimSpace(single))
+				if len(parts) != 3 {
+					continue
+				}
+				out[strings.ToLower(parts[0])] = struct{}{}
+				if _, isLiteral := parseLiteral(parts[2]); !isLiteral {
+					out[strings.ToLower(parts[2])] = struct{}{} // field-to-field comparison
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Evaluate checks cached device data against one condition.
-// data keys are lowercase field names from the MQTT payload data{} object.
+// data keys are lowercase field names from the MQTT payload.
+// Cooldown is NOT applied here — RuleManager owns it.
 func (r *AlertRule) Evaluate(data map[string]float64, condition AlertCondition) (bool, string) {
 	if len(data) == 0 {
 		return false, ""
@@ -104,12 +153,12 @@ func (r *AlertRule) Evaluate(data map[string]float64, condition AlertCondition) 
 		return false, ""
 	}
 
-	if !r.shouldAlert(condition.ID) {
-		return false, ""
+	field := strings.ToLower(condition.FieldName)
+	if field == "" {
+		field = strings.ToLower(condition.Device) // legacy rules without fieldName
 	}
 
-	currentVal := data[strings.ToLower(condition.FieldName)]
-	return true, r.generateAlertMessage(condition, currentVal)
+	return true, r.generateAlertMessage(condition, field, data[field])
 }
 
 // evaluateExpression handles simple and AND/OR compound expressions.
@@ -139,6 +188,7 @@ func (r *AlertRule) evaluateExpression(expr string, data map[string]float64) boo
 }
 
 // evalSingle evaluates "fieldname operator threshold", case-insensitive field lookup.
+// threshold may be a number, true/false, or another field name.
 func (r *AlertRule) evalSingle(expr string, data map[string]float64) bool {
 	parts := strings.Fields(expr)
 	if len(parts) != 3 {
@@ -152,21 +202,25 @@ func (r *AlertRule) evalSingle(expr string, data map[string]float64) bool {
 
 	val, exists := data[fieldName]
 	if !exists {
-		r.logger.Warn("Field not found in device data",
+		// Debug, not Warn: with AND across categories one side can be
+		// legitimately missing/stale. Real misconfig shows as no alerts +
+		// this line at LOG_LEVEL=debug.
+		r.logger.Debug("Field not found in device data",
+			zap.String("rule_id", r.ID),
 			zap.String("field", fieldName),
 			zap.Strings("available", keysOf(data)),
 		)
 		return false
 	}
 
-	threshold, err := strconv.ParseFloat(threshStr, 64)
-	if err != nil {
-		if ref, ok := data[strings.ToLower(threshStr)]; ok {
-			threshold = ref
-		} else {
-			r.logger.Warn("Invalid threshold", zap.String("expr", expr))
+	threshold, ok := parseLiteral(threshStr)
+	if !ok {
+		ref, refOk := data[strings.ToLower(threshStr)]
+		if !refOk {
+			r.logger.Warn("Invalid threshold", zap.String("rule_id", r.ID), zap.String("expr", expr))
 			return false
 		}
+		threshold = ref
 	}
 
 	switch operator {
@@ -183,24 +237,37 @@ func (r *AlertRule) evalSingle(expr string, data map[string]float64) bool {
 	case "!=":
 		return val != threshold
 	default:
-		r.logger.Warn("Unsupported operator", zap.String("op", operator))
+		r.logger.Warn("Unsupported operator", zap.String("rule_id", r.ID), zap.String("op", operator))
 		return false
 	}
 }
 
+// parseLiteral parses a numeric or boolean literal. Booleans map to 1 / 0,
+// matching convertToFloat's handling of boolean payload fields.
+func parseLiteral(s string) (float64, bool) {
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return f, true
+	}
+	switch strings.ToLower(s) {
+	case "true":
+		return 1, true
+	case "false":
+		return 0, true
+	}
+	return 0, false
+}
+
 func splitOn(expr, logicalOp string) []string {
-	sep := " " + logicalOp + " "
-	upper := strings.ToUpper(expr)
+	sep := " " + strings.ToUpper(logicalOp) + " "
 	var parts []string
 	for {
-		idx := strings.Index(strings.ToUpper(upper), strings.ToUpper(sep))
+		idx := strings.Index(strings.ToUpper(expr), sep)
 		if idx < 0 {
 			parts = append(parts, expr)
 			break
 		}
 		parts = append(parts, expr[:idx])
 		expr = expr[idx+len(sep):]
-		upper = strings.ToUpper(expr)
 	}
 	return parts
 }
@@ -213,41 +280,31 @@ func keysOf(m map[string]float64) []string {
 	return keys
 }
 
-func (r *AlertRule) shouldAlert(id int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.LastAlertTime == nil {
-		r.LastAlertTime = make(map[int]time.Time)
-	}
-	now := time.Now()
-	last, exists := r.LastAlertTime[id]
-	if !exists || now.Sub(last) >= r.CooldownPeriod {
-		r.LastAlertTime[id] = now
-		return true
-	}
-	return false
-}
-
-func (r *AlertRule) generateAlertMessage(condition AlertCondition, currentValue float64) string {
+func (r *AlertRule) generateAlertMessage(condition AlertCondition, field string, currentValue float64) string {
 	unit := ""
 	if len(condition.Unit) > 0 {
 		unit = condition.Unit[0]
 	}
 
-	// Render the message template with actual values
+	// {{device}} is the device label the rule watches — not the field name.
+	deviceLabel := r.Device
+	if deviceLabel == "" {
+		deviceLabel = condition.Device
+	}
+
 	rendered := condition.MessageTemplate
 	if rendered == "" {
-		rendered = "{{device}} exceeded threshold — currently {{value}}{{unit}} (limit: {{threshold}}{{unit}})"
+		rendered = "{{device}} {{field}} exceeded threshold — currently {{value}}{{unit}} (limit: {{threshold}}{{unit}})"
 	}
-	rendered = strings.ReplaceAll(rendered, "{{device}}", condition.Device)
-	rendered = strings.ReplaceAll(rendered, "{{field}}", strings.ToLower(condition.FieldName))
+	rendered = strings.ReplaceAll(rendered, "{{device}}", deviceLabel)
+	rendered = strings.ReplaceAll(rendered, "{{field}}", field)
 	rendered = strings.ReplaceAll(rendered, "{{value}}", fmt.Sprintf("%.2f", currentValue))
 	rendered = strings.ReplaceAll(rendered, "{{threshold}}", fmt.Sprintf("%.2f", condition.ThresholdFloat()))
 	rendered = strings.ReplaceAll(rendered, "{{unit}}", unit)
 	rendered = strings.ReplaceAll(rendered, "{{timestamp}}", time.Now().Format("2006-01-02 15:04:05"))
 
 	alert := AlertMessage{
-		Device:    condition.Device,
+		Device:    deviceLabel,
 		Current:   math.Round(currentValue*100) / 100,
 		Threshold: condition.ThresholdFloat(),
 		Message:   rendered,
@@ -257,7 +314,7 @@ func (r *AlertRule) generateAlertMessage(condition AlertCondition, currentValue 
 	b, err := json.Marshal(alert)
 	if err != nil {
 		r.logger.Warn("Failed to marshal alert", zap.Error(err))
-		return fmt.Sprintf(`{"error":"marshal failed","device":"%s"}`, condition.Device)
+		return fmt.Sprintf(`{"error":"marshal failed","device":"%s"}`, deviceLabel)
 	}
 	return string(b)
 }

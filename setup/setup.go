@@ -17,6 +17,11 @@ import (
 
 func InitLogger() *zap.Logger {
 	cfg := zap.NewProductionConfig()
+	if lvl := os.Getenv("LOG_LEVEL"); lvl != "" {
+		if l, err := zap.ParseAtomicLevel(lvl); err == nil {
+			cfg.Level = l
+		}
+	}
 	cfg.EncoderConfig.TimeKey = ""
 	cfg.EncoderConfig.MessageKey = "message"
 	cfg.EncoderConfig.LevelKey = "severity"
