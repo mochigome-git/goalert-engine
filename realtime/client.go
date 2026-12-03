@@ -38,6 +38,12 @@ type Client struct {
 	subscriptions   []PostgresChangesOptions
 	messageHandlers map[string]func(map[string]any)
 
+	// Broadcast channels (see broadcast.go)
+	broadcastSubs     []BroadcastOptions
+	broadcastHandlers map[string]func(event string, payload map[string]any)
+	pendingJoins      map[string]chan error
+	refSeq            uint64
+
 	logger            *zap.Logger
 	reconnectMu       sync.Mutex
 	dialTimeout       time.Duration
@@ -64,6 +70,8 @@ func CreateRealtimeClient(projectRef string, apiKey string, logger *zap.Logger) 
 		reconnectInterval: 500 * time.Millisecond,
 		state:             stateDisconnected,
 		messageHandlers:   make(map[string]func(map[string]any)),
+		broadcastHandlers: make(map[string]func(event string, payload map[string]any)),
+		pendingJoins:      make(map[string]chan error),
 	}
 }
 
@@ -283,6 +291,8 @@ func (client *Client) resubscribeAll() {
 	for _, sub := range subs {
 		_ = client.sendSubscription(sub)
 	}
+
+	client.rejoinBroadcasts()
 }
 
 // Listen to the Realtime server and monitoring if postgres changes triggered
@@ -355,6 +365,10 @@ func (client *Client) listenForMessages() {
 				go client.reconnect(context.Background())
 				return
 			}
+			continue
+		}
+
+		if client.handleBroadcastFrame(msg) {
 			continue
 		}
 

@@ -76,9 +76,26 @@ func NewSupabaseRuleLoader(cfg config.Config, logger *zap.Logger) (*SupabaseRule
 	}, nil
 }
 
+// rulesBroadcastTopic is sent by app.broadcast_table_change (supabase repo)
+// for every change of alerts.alert_rules, alerts.model_group and
+// alerts.model_group_rules. Only roles that bypass RLS (service_role) can
+// join it.
+const rulesBroadcastTopic = "service:alert-rules"
+
+// rulesSafetyReload re-reads the rules periodically while listening on
+// Broadcast, which (unlike the WAL) has no replay: a change sent while the
+// socket was reconnecting would otherwise be missed until the next one.
+const rulesSafetyReload = 10 * time.Minute
+
 // WatchChanges reloads all rules whenever anything that affects the active
-// rule set changes. All three tables must be in the supabase_realtime
-// publication or their events never arrive.
+// rule set changes.
+//
+// Preferred: the private Broadcast topic service:alert-rules (no
+// postgres_changes subscription, so this service no longer keeps the
+// Realtime WAL poller running). Fallback, when that topic can't be joined
+// (older database without the broadcast trigger, a non-service key, or a
+// schema other than "alerts"): postgres_changes on the three tables, which
+// must then be in the supabase_realtime publication.
 func (s *SupabaseRuleLoader) WatchChanges(ctx context.Context, onUpdate func([]AlertRule)) error {
 	reload := func(source string) {
 		s.cache.Del("all_rules")
@@ -88,6 +105,40 @@ func (s *SupabaseRuleLoader) WatchChanges(ctx context.Context, onUpdate func([]A
 			return
 		}
 		onUpdate(updatedRules)
+	}
+
+	if s.schema == "alerts" {
+		err := s.realtime.ListenToBroadcast(realtime.BroadcastOptions{
+			Topic:   rulesBroadcastTopic,
+			Private: true,
+		}, func(event string, payload map[string]any) {
+			table, _ := payload["table"].(string)
+			s.logger.Info("Rules source changed — reloading",
+				zap.String("table", table),
+				zap.String("operation", event),
+				zap.String("via", "broadcast"),
+			)
+			reload(table)
+		})
+		if err == nil {
+			s.logger.Info("Watching rule changes via Broadcast", zap.String("topic", rulesBroadcastTopic))
+			go func() {
+				ticker := time.NewTicker(rulesSafetyReload)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						s.logger.Info("Stopping realtime watcher")
+						return
+					case <-ticker.C:
+						reload("periodic")
+					}
+				}
+			}()
+			return nil
+		}
+		s.logger.Warn("Broadcast topic unavailable, falling back to postgres_changes",
+			zap.String("topic", rulesBroadcastTopic), zap.Error(err))
 	}
 
 	watched := []struct {
