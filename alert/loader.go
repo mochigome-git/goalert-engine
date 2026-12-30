@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"goalert-engine/realtime"
@@ -21,6 +22,7 @@ import (
 
 type SupabaseRuleLoader struct {
 	client            *supabase.Client
+	production        *supabase.Client // machine address tables
 	cache             *ristretto.Cache
 	ttl               time.Duration
 	TableName         string
@@ -31,6 +33,9 @@ type SupabaseRuleLoader struct {
 	ForeignKey        string
 	ForeignKeyCheck   string
 	RealtimeTableName string
+
+	formatsMu sync.Mutex
+	formats   map[string]map[string]FieldFormat // last good read, by device_id
 }
 
 func NewSupabaseRuleLoader(cfg config.Config, logger *zap.Logger) (*SupabaseRuleLoader, error) {
@@ -56,6 +61,13 @@ func NewSupabaseRuleLoader(cfg config.Config, logger *zap.Logger) (*SupabaseRule
 		return nil, fmt.Errorf("failed to initialize Supabase client: %w", err)
 	}
 
+	production, err := supabase.NewClient(cfg.Supabase.URL, cfg.Supabase.Key, &supabase.ClientOptions{
+		Schema: "production",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize Supabase client: %w", err)
+	}
+
 	rtClient := realtime.CreateRealtimeClient(projectRef, cfg.Supabase.Key, logger)
 	if err := rtClient.Connect(); err != nil {
 		return nil, fmt.Errorf("failed to connect to realtime service: %w", err)
@@ -63,6 +75,7 @@ func NewSupabaseRuleLoader(cfg config.Config, logger *zap.Logger) (*SupabaseRule
 
 	return &SupabaseRuleLoader{
 		client:            client,
+		production:        production,
 		cache:             cache,
 		ttl:               5 * time.Minute,
 		logger:            logger,
@@ -195,6 +208,26 @@ func (s *SupabaseRuleLoader) GetRules() ([]AlertRule, error) {
 	return rules, nil
 }
 
+// loadFieldFormats reads the name, unit and decimals each machine sets for its
+// fields. They are only for the alert text, so a failed read keeps the last
+// good ones and never stops the rules from loading.
+func (s *SupabaseRuleLoader) loadFieldFormats() map[string]map[string]FieldFormat {
+	s.formatsMu.Lock()
+	defer s.formatsMu.Unlock()
+
+	var rows []machineRow
+	_, err := s.production.
+		From("machine_with_devices").
+		Select("devices,field_labels:config->field_labels", "", false).
+		ExecuteTo(&rows)
+	if err != nil {
+		s.logger.Warn("Could not read machine field settings — alert text may show raw values", zap.Error(err))
+		return s.formats
+	}
+	s.formats = fieldFormats(rows)
+	return s.formats
+}
+
 func (s *SupabaseRuleLoader) loadFromSupabase() ([]AlertRule, error) {
 	// Only load rules that belong to an ENABLED model group.
 	// Join: alert_rules → model_group_rules → model_group (enabled = true)
@@ -226,6 +259,8 @@ func (s *SupabaseRuleLoader) loadFromSupabase() ([]AlertRule, error) {
 
 	s.logger.Info("Fetched rules from DB", zap.Int("count", len(dbRules)))
 
+	formats := s.loadFieldFormats()
+
 	rules := make([]AlertRule, len(dbRules))
 	for i, r := range dbRules {
 		rules[i] = *NewAlertRule(
@@ -240,6 +275,7 @@ func (s *SupabaseRuleLoader) loadFromSupabase() ([]AlertRule, error) {
 			r.Conditions,
 			s.logger,
 		)
+		rules[i].formats = formats[r.DeviceID]
 	}
 
 	return rules, nil

@@ -38,6 +38,10 @@ type AlertRule struct {
 	// fields = every payload field this rule's expressions read (lowercase).
 	// nil → unknown, rule is evaluated on every message for its device.
 	fields map[string]struct{}
+
+	// formats = how the linked machine reads each field (lowercase name).
+	// nil → the device has no machine; values are written as they arrive.
+	formats map[string]FieldFormat
 }
 
 type AlertCondition struct {
@@ -77,6 +81,12 @@ type AlertMessage struct {
 	Message   string   `json:"message"`
 	Unit      []string `json:"unit"`
 	Severity  string   `json:"severity"`
+
+	// The field that tripped the rule. With Decimals set, Current and
+	// Threshold are already shifted to the machine's decimals.
+	Field     string `json:"field,omitempty"`
+	FieldName string `json:"field_name,omitempty"`
+	Decimals  *int   `json:"decimals,omitempty"`
 }
 
 func NewAlertRule(id, tenantID, deviceID string, topics []string, table, field, category, device string, conditions []AlertCondition, logger *zap.Logger) *AlertRule {
@@ -281,9 +291,20 @@ func keysOf(m map[string]float64) []string {
 }
 
 func (r *AlertRule) generateAlertMessage(condition AlertCondition, field string, currentValue float64) string {
+	format := r.formats[field]
+
+	units := condition.Unit
+	if (len(units) == 0 || units[0] == "") && format.Unit != "" {
+		units = []string{format.Unit}
+	}
 	unit := ""
-	if len(condition.Unit) > 0 {
-		unit = condition.Unit[0]
+	if len(units) > 0 {
+		unit = units[0]
+	}
+
+	fieldLabel := format.Name
+	if fieldLabel == "" {
+		fieldLabel = field
 	}
 
 	// {{device}} is the device label the rule watches — not the field name.
@@ -297,19 +318,22 @@ func (r *AlertRule) generateAlertMessage(condition AlertCondition, field string,
 		rendered = "{{device}} {{field}} exceeded threshold — currently {{value}}{{unit}} (limit: {{threshold}}{{unit}})"
 	}
 	rendered = strings.ReplaceAll(rendered, "{{device}}", deviceLabel)
-	rendered = strings.ReplaceAll(rendered, "{{field}}", field)
-	rendered = strings.ReplaceAll(rendered, "{{value}}", fmt.Sprintf("%.2f", currentValue))
-	rendered = strings.ReplaceAll(rendered, "{{threshold}}", fmt.Sprintf("%.2f", condition.ThresholdFloat()))
+	rendered = strings.ReplaceAll(rendered, "{{field}}", fieldLabel)
+	rendered = strings.ReplaceAll(rendered, "{{value}}", format.text(currentValue))
+	rendered = strings.ReplaceAll(rendered, "{{threshold}}", format.text(condition.ThresholdFloat()))
 	rendered = strings.ReplaceAll(rendered, "{{unit}}", unit)
 	rendered = strings.ReplaceAll(rendered, "{{timestamp}}", time.Now().Format("2006-01-02 15:04:05"))
 
 	alert := AlertMessage{
 		Device:    deviceLabel,
-		Current:   math.Round(currentValue*100) / 100,
-		Threshold: condition.ThresholdFloat(),
+		Current:   format.number(math.Round(currentValue*100) / 100),
+		Threshold: format.number(condition.ThresholdFloat()),
 		Message:   rendered,
-		Unit:      condition.Unit,
+		Unit:      units,
 		Severity:  getLevelString(condition.Level),
+		Field:     field,
+		FieldName: format.Name,
+		Decimals:  format.Decimals,
 	}
 	b, err := json.Marshal(alert)
 	if err != nil {
