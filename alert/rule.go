@@ -75,6 +75,8 @@ func (c *AlertCondition) ThresholdFloat() float64 {
 }
 
 type AlertMessage struct {
+	// The rule that tripped. The database uses it to decide who sees the alert.
+	RuleID    string   `json:"rule_id,omitempty"`
 	Device    string   `json:"device"`
 	Current   float64  `json:"current"`
 	Threshold float64  `json:"threshold"`
@@ -325,6 +327,7 @@ func (r *AlertRule) generateAlertMessage(condition AlertCondition, field string,
 	rendered = strings.ReplaceAll(rendered, "{{timestamp}}", time.Now().Format("2006-01-02 15:04:05"))
 
 	alert := AlertMessage{
+		RuleID:    r.ID,
 		Device:    deviceLabel,
 		Current:   format.number(math.Round(currentValue*100) / 100),
 		Threshold: format.number(condition.ThresholdFloat()),
