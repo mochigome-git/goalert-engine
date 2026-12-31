@@ -62,8 +62,8 @@ func TestAlertUsesMachineFormat(t *testing.T) {
 			if err := json.Unmarshal([]byte(out), &m); err != nil {
 				t.Fatal(err)
 			}
-			if m.Message != tc.message || m.Current != tc.current || m.Threshold != tc.limit {
-				t.Errorf("got %q current=%v threshold=%v", m.Message, m.Current, m.Threshold)
+			if m.RuleID != "r" || m.Message != tc.message || m.Current != tc.current || m.Threshold != tc.limit {
+				t.Errorf("got rule %q, %q current=%v threshold=%v", m.RuleID, m.Message, m.Current, m.Threshold)
 			}
 		})
 	}
